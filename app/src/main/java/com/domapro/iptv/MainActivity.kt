@@ -3,6 +3,7 @@ package com.domapro.iptv
 import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -25,25 +26,28 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
-import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.domapro.iptv.model.Channel
 import com.domapro.iptv.model.M3uParser
+import com.domapro.iptv.model.MediaType
 import com.domapro.iptv.model.XtreamCredentials
 import com.domapro.iptv.model.XtreamCatalog
+import com.domapro.iptv.model.XtreamEpisode
 import com.domapro.iptv.model.XtreamLoader
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -68,12 +72,15 @@ class MainActivity : ComponentActivity() {
                     surface = Surface
                 )
             ) {
-                IptvApp(
-                    prefs = prefs,
-                    loadPlaylist = ::loadPlaylist,
-                    loadXtream = ::loadXtream,
-                    player = exoPlayer!!
-                )
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    IptvApp(
+                        prefs = prefs,
+                        loadPlaylist = ::loadPlaylist,
+                        loadXtream = ::loadXtream,
+                        loadSeriesEpisodes = ::loadSeriesEpisodes,
+                        player = exoPlayer!!
+                    )
+                }
             }
         }
     }
@@ -101,6 +108,13 @@ class MainActivity : ComponentActivity() {
         withContext(Dispatchers.IO) {
             XtreamLoader.loadCatalog(httpClient, credentials)
         }
+
+    private suspend fun loadSeriesEpisodes(
+        credentials: XtreamCredentials,
+        seriesId: String
+    ): List<XtreamEpisode> = withContext(Dispatchers.IO) {
+        XtreamLoader.loadSeriesEpisodes(httpClient, credentials, seriesId)
+    }
 }
 
 @Composable
@@ -108,6 +122,7 @@ private fun IptvApp(
     prefs: android.content.SharedPreferences,
     loadPlaylist: suspend (String) -> List<Channel>,
     loadXtream: suspend (XtreamCredentials) -> XtreamCatalog,
+    loadSeriesEpisodes: suspend (XtreamCredentials, String) -> List<XtreamEpisode>,
     player: ExoPlayer
 ) {
     var playlistUrl by remember { mutableStateOf(prefs.getString("playlist_url", "") ?: "") }
@@ -122,12 +137,25 @@ private fun IptvApp(
     var search by remember { mutableStateOf("") }
     var selectedGroup by remember { mutableStateOf("All") }
     var selectedChannel by remember { mutableStateOf<Channel?>(null) }
+    var selectedSeries by remember { mutableStateOf<Channel?>(null) }
+    var seriesEpisodes by remember { mutableStateOf(emptyList<XtreamEpisode>()) }
+    var isLoadingEpisodes by remember { mutableStateOf(false) }
+    var episodesError by remember { mutableStateOf<String?>(null) }
     var showPlaylistDialog by remember { mutableStateOf(false) }
     var showXtreamDialog by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var favorites by remember {
         mutableStateOf(prefs.getStringSet("favorites", emptySet())?.toSet() ?: emptySet())
+    }
+
+    BackHandler(enabled = selectedChannel != null || selectedSeries != null) {
+        if (selectedChannel != null) {
+            player.stop()
+            selectedChannel = null
+        } else {
+            selectedSeries = null
+        }
     }
 
     LaunchedEffect(playlistUrl) {
@@ -139,7 +167,9 @@ private fun IptvApp(
                 channels = liveChannels
                 selectedMedia = "Live"
                 if (liveChannels.isEmpty()) error = "No channels found"
-            } catch (t: Throwable) {
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (t: Exception) {
                 error = t.message ?: "Unable to load playlist"
             } finally {
                 isLoading = false
@@ -166,7 +196,9 @@ private fun IptvApp(
                 if (catalog.live.isEmpty() && catalog.movies.isEmpty() && catalog.series.isEmpty()) {
                     error = "No Xtream content found"
                 }
-            } catch (t: Throwable) {
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (t: Exception) {
                 error = t.message ?: "Unable to connect to Xtream"
             } finally {
                 isLoading = false
@@ -181,6 +213,27 @@ private fun IptvApp(
             else -> liveChannels
         }
         selectedGroup = "All"
+    }
+
+    LaunchedEffect(selectedSeries?.seriesId, xtreamUrl, xtreamUsername, xtreamPassword) {
+        val seriesId = selectedSeries?.seriesId ?: return@LaunchedEffect
+        isLoadingEpisodes = true
+        episodesError = null
+        try {
+            seriesEpisodes = loadSeriesEpisodes(
+                XtreamCredentials(xtreamUrl, xtreamUsername, xtreamPassword),
+                seriesId
+            )
+            if (seriesEpisodes.isEmpty()) {
+                episodesError = "No episodes found for this series"
+            }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (t: Exception) {
+            episodesError = t.message ?: "Unable to load episodes"
+        } finally {
+            isLoadingEpisodes = false
+        }
     }
 
     fun toggleFavorite(channel: Channel) {
@@ -227,6 +280,23 @@ private fun IptvApp(
                 selectedChannel = null
             }
         )
+    } else if (selectedSeries != null) {
+        SeriesDetailScreen(
+            series = selectedSeries!!,
+            episodes = seriesEpisodes,
+            isLoading = isLoadingEpisodes,
+            error = episodesError,
+            onBack = { selectedSeries = null },
+            onPlayEpisode = { episode ->
+                selectedChannel = Channel(
+                    name = "${episode.episodeNumber}. ${episode.title}",
+                    url = episode.url,
+                    logoUrl = episode.imageUrl ?: selectedSeries?.logoUrl,
+                    group = "Season ${episode.season}",
+                    mediaType = MediaType.SERIES
+                )
+            }
+        )
     } else {
         Scaffold(
             containerColor = DarkBackground,
@@ -259,9 +329,9 @@ private fun IptvApp(
                             label = {
                                 Text(
                                     when (media) {
-                                        "Live" -> "Channels"
-                                        "Movies" -> "Movies"
-                                        else -> "Series"
+                                        "Live" -> "القنوات"
+                                        "Movies" -> "أفلام"
+                                        else -> "مسلسلات"
                                     }
                                 )
                             }
@@ -272,7 +342,7 @@ private fun IptvApp(
                     value = search,
                     onValueChange = { search = it },
                     leadingIcon = { Icon(Icons.Default.Search, null, tint = Color.Gray) },
-                    placeholder = { Text("Search channels") },
+                    placeholder = { Text("ابحث عن قناة أو فيلم أو مسلسل") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     modifier = Modifier
@@ -287,7 +357,15 @@ private fun IptvApp(
                         FilterChip(
                             selected = selectedGroup == group,
                             onClick = { selectedGroup = group },
-                            label = { Text(group) }
+                            label = {
+                                Text(
+                                    when (group) {
+                                        "All" -> "الكل"
+                                        "Favorites" -> "المفضلة"
+                                        else -> group
+                                    }
+                                )
+                            }
                         )
                     }
                 }
@@ -297,8 +375,8 @@ private fun IptvApp(
                         CircularProgressIndicator(color = Accent)
                     }
                     error != null -> EmptyState(error!!, onAdd = { showXtreamDialog = true })
-                    channels.isEmpty() -> EmptyState("Add Xtream details or an M3U/M3U8 playlist", onAdd = { showXtreamDialog = true })
-                    filtered.isEmpty() -> EmptyState("No matching channels", onAdd = null)
+                    channels.isEmpty() -> EmptyState("أضف بيانات Xtream أو رابط قائمة M3U", onAdd = { showXtreamDialog = true })
+                    filtered.isEmpty() -> EmptyState("لا توجد نتائج مطابقة", onAdd = null)
                     else -> LazyVerticalGrid(
                         columns = GridCells.Fixed(2),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp, bottom = 88.dp),
@@ -306,10 +384,17 @@ private fun IptvApp(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(filtered, key = { it.id }) { channel ->
-                            ChannelRow(
+                            ChannelCard(
                                 channel = channel,
                                 favorite = favorites.contains(channel.id),
-                                onPlay = { play(channel) },
+                                onPlay = {
+                                    if (channel.mediaType == MediaType.SERIES) {
+                                        selectedSeries = channel
+                                        seriesEpisodes = emptyList()
+                                    } else {
+                                        play(channel)
+                                    }
+                                },
                                 onFavorite = { toggleFavorite(channel) }
                             )
                         }
@@ -325,7 +410,18 @@ private fun IptvApp(
             onDismiss = { showPlaylistDialog = false },
             onSave = { url ->
                 playlistUrl = url
-                prefs.edit().putString("playlist_url", url).apply()
+                selectedMedia = "Live"
+                prefs.edit()
+                    .putString("playlist_url", url)
+                    .remove("xtream_url")
+                    .remove("xtream_username")
+                    .remove("xtream_password")
+                    .apply()
+                xtreamUrl = ""
+                xtreamUsername = ""
+                xtreamPassword = ""
+                movieChannels = emptyList()
+                seriesChannels = emptyList()
                 showPlaylistDialog = false
             }
         )
@@ -359,7 +455,114 @@ private fun IptvApp(
 }
 
 @Composable
-private fun ChannelRow(
+private fun SeriesDetailScreen(
+    series: Channel,
+    episodes: List<XtreamEpisode>,
+    isLoading: Boolean,
+    error: String?,
+    onBack: () -> Unit,
+    onPlayEpisode: (XtreamEpisode) -> Unit
+) {
+    var selectedSeason by remember(series.seriesId) { mutableStateOf("All") }
+    val seasons = remember(episodes) {
+        listOf("All") + episodes.map { it.season }.distinct()
+            .sortedBy { it.toIntOrNull() ?: Int.MAX_VALUE }
+    }
+    val visibleEpisodes = remember(episodes, selectedSeason) {
+        if (selectedSeason == "All") episodes else episodes.filter { it.season == selectedSeason }
+    }
+
+    Scaffold(containerColor = DarkBackground) { padding ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                TextButton(onClick = onBack) { Text("رجوع", color = Color.White) }
+                Text(
+                    series.name,
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (seasons.size > 1) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(seasons) { season ->
+                        FilterChip(
+                            selected = selectedSeason == season,
+                            onClick = { selectedSeason = season },
+                            label = { Text(if (season == "All") "كل المواسم" else "الموسم $season") }
+                        )
+                    }
+                }
+            }
+            when {
+                isLoading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = Accent)
+                }
+                error != null -> EmptyState(error, onAdd = null)
+                else -> LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(visibleEpisodes, key = { "${it.season}-${it.episodeNumber}-${it.url}" }) { episode ->
+                        Surface(
+                            color = Surface,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onPlayEpisode(episode) }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(10.dp)
+                            ) {
+                                AsyncImage(
+                                    model = episode.imageUrl ?: series.logoUrl,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(width = 112.dp, height = 68.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0xFF252932))
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        episode.title,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        "S${episode.season} · E${episode.episodeNumber}",
+                                        color = Color(0xFF9DA4B0),
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                                Text("▶", color = Accent, modifier = Modifier.padding(horizontal = 8.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChannelCard(
     channel: Channel,
     favorite: Boolean,
     onPlay: () -> Unit,
@@ -372,21 +575,37 @@ private fun ChannelRow(
             .fillMaxWidth()
             .clickable(onClick = onPlay)
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(10.dp)
-        ) {
-            AsyncImage(
-                model = channel.logoUrl,
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .size(56.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color(0xFF252932))
-            )
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
+        Column(Modifier.padding(8.dp)) {
+            Box {
+                AsyncImage(
+                    model = channel.logoUrl,
+                    contentDescription = null,
+                    contentScale = if (channel.mediaType == MediaType.LIVE) {
+                        ContentScale.Fit
+                    } else {
+                        ContentScale.Crop
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(132.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF252932))
+                )
+                IconButton(
+                    onClick = onFavorite,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(2.dp)
+                        .background(Color(0x99000000), RoundedCornerShape(50))
+                ) {
+                    Icon(
+                        if (favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                        contentDescription = if (favorite) "إزالة من المفضلة" else "إضافة إلى المفضلة",
+                        tint = if (favorite) Accent else Color.White
+                    )
+                }
+            }
+            Column(Modifier.padding(horizontal = 4.dp, vertical = 8.dp)) {
                 Text(
                     channel.name,
                     color = Color.White,
@@ -394,13 +613,12 @@ private fun ChannelRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(channel.group, color = Color(0xFF9DA4B0), style = MaterialTheme.typography.bodySmall)
-            }
-            IconButton(onClick = onFavorite) {
-                Icon(
-                    if (favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                    contentDescription = if (favorite) "Remove favorite" else "Add favorite",
-                    tint = if (favorite) Accent else Color(0xFF9DA4B0)
+                Text(
+                    channel.group,
+                    color = Color(0xFF9DA4B0),
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -439,7 +657,7 @@ private fun PlayerScreen(
                     .fillMaxWidth()
                     .padding(16.dp)
             ) {
-                TextButton(onClick = onBack) { Text("Back", color = Color.White) }
+                TextButton(onClick = onBack) { Text("رجوع", color = Color.White) }
                 Spacer(Modifier.weight(1f))
                 Text(
                     channel.name,
@@ -468,7 +686,7 @@ private fun EmptyState(message: String, onAdd: (() -> Unit)?) {
             Text(message, color = Color(0xFFB5BAC4))
             if (onAdd != null) {
                 Spacer(Modifier.height(12.dp))
-                Button(onClick = onAdd) { Text("Add playlist") }
+                Button(onClick = onAdd) { Text("إضافة قائمة") }
             }
         }
     }
@@ -483,12 +701,12 @@ private fun PlaylistDialog(
     var url by remember { mutableStateOf(initialUrl) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Playlist URL") },
+        title = { Text("رابط قائمة التشغيل") },
         text = {
             OutlinedTextField(
                 value = url,
                 onValueChange = { url = it.trim() },
-                label = { Text("http://.../playlist.m3u") },
+                label = { Text("رابط M3U أو M3U8") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.Uri,
@@ -500,9 +718,9 @@ private fun PlaylistDialog(
             TextButton(
                 enabled = url.startsWith("http://") || url.startsWith("https://"),
                 onClick = { onSave(url) }
-            ) { Text("Load") }
+            ) { Text("تحميل") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
     )
 }
 
@@ -522,13 +740,13 @@ private fun XtreamDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Xtream connection") },
+        title = { Text("إعداد Xtream") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = url,
                     onValueChange = { url = it.trim().trimEnd('/') },
-                    label = { Text("Server URL") },
+                    label = { Text("رابط الخادم") },
                     placeholder = { Text("http://server:8080") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(
@@ -539,22 +757,23 @@ private fun XtreamDialog(
                 OutlinedTextField(
                     value = username,
                     onValueChange = { username = it.trim() },
-                    label = { Text("Username") },
+                    label = { Text("اسم المستخدم") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next)
                 )
                 OutlinedTextField(
                     value = password,
                     onValueChange = { password = it },
-                    label = { Text("Password") },
+                    label = { Text("كلمة المرور") },
                     singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.Password,
                         imeAction = ImeAction.Done
                     )
                 )
                 TextButton(onClick = onPlaylist) {
-                    Text("Use M3U/M3U8 URL instead")
+                    Text("استخدام رابط M3U/M3U8 بدلاً من ذلك")
                 }
             }
         },
@@ -562,8 +781,8 @@ private fun XtreamDialog(
             TextButton(
                 enabled = valid && username.isNotBlank() && password.isNotBlank(),
                 onClick = { onSave(url, username, password) }
-            ) { Text("Connect") }
+            ) { Text("اتصال") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
     )
 }

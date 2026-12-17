@@ -13,7 +13,7 @@ data class Channel(
     val seriesId: String? = null
 ) {
     val id: String
-        get() = "$name|$url"
+        get() = seriesId?.let { "series:$it" } ?: "$name|$url"
 }
 
 object M3uParser {
